@@ -16,7 +16,7 @@ console.log(`解放プロセスを起動しました（${intervalMs / 1000}秒�
 while (!stop.signal.aborted) {
   try {
     const released = await releaseExpiredHolds(pool, RELEASE_LIMIT);
-    if (released > 0) console.log(`期限切れの${released}席を空席に戻しました`);
+    if (released > 0) console.log(`猶予が終わった${released}席を空席に戻しました`);
   } catch (error) {
     console.error('解放に失敗しました。次の回でやり直します', error);
   }

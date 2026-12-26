@@ -19,7 +19,7 @@ async function findOrderByRequestKey(
   { requestKey, eventId, buyerId, seatNumbers }: HoldRequest,
 ): Promise<Order | undefined> {
   const { rows } = await client.query<Order & { isSameRequest: boolean }>(
-    `SELECT id AS "orderId", status, expires_at AS "expiresAt",
+    `SELECT id AS "orderId", status, payment_due_at AS "paymentDueAt",
             (event_id = $2 AND buyer_id = $3 AND seat_numbers = $4) AS "isSameRequest"
        FROM orders
       WHERE request_key = $1`,
@@ -39,7 +39,7 @@ async function findOrderByRequestKey(
  * 分離レベルはREAD COMMITTEDが前提。ロックを待った後の検索と集計に、
  * 先に終わった申し込みの結果が見える必要があるため。
  */
-export const holdProtected: Hold = (pool, request, holdSeconds) =>
+export const holdProtected: Hold = (pool, request, duration) =>
   withTransaction(pool, async (client) => {
     await assertEventExists(client, request.eventId);
     await lockEventBuyer(client, request);
@@ -48,7 +48,7 @@ export const holdProtected: Hold = (pool, request, holdSeconds) =>
     if (existing) return { order: existing, created: false };
 
     await assertWithinLimit(client, request);
-    const order = await createOrder(client, request, holdSeconds, request.requestKey);
+    const order = await createOrder(client, request, duration, request.requestKey);
     // 同じ人の再送は上で見つかる。ここで重なるのは、別の人か別の公演の申し込みだけ
     if (!order) throw new HoldRejected('request_key_reused');
     await holdAvailableSeats(client, request, order.orderId);

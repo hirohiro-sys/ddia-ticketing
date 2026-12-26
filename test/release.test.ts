@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { holdProtected } from '../src/hold/protected.ts';
 import { releaseExpiredHolds } from '../src/release/release.ts';
-import { countTakenSeats, expireHold, startTestApi, type TestApi } from './support.ts';
+import { countTakenSeats, expireHold, startGracePeriod, startTestApi, type TestApi } from './support.ts';
 
 describe('解放プロセス', () => {
   let api: TestApi;
@@ -17,9 +17,10 @@ describe('解放プロセス', () => {
     await expireHold(api.pool, body.orderId!);
   }
 
-  test('期限切れの席だけを空席に戻す', async () => {
+  test('猶予が終わった席だけを空席に戻す', async () => {
     await holdAndExpire('buyer-1', [1, 2]);
-    await api.hold('buyer-2', [3]);
+    const { body } = await api.hold('buyer-2', [3]);
+    await startGracePeriod(api.pool, body.orderId!);
 
     assert.equal(await releaseExpiredHolds(api.pool, 100), 2);
 

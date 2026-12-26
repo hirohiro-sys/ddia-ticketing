@@ -9,7 +9,9 @@ import {
   holdTenSeatsByOneBuyer,
   countOrders,
   expireHold,
+  getSeat,
   sendSameHoldTenTimes,
+  startGracePeriod,
   countTakenSeats,
   countStatus,
   startTestApi,
@@ -175,7 +177,7 @@ describeWithApi('両方を防ぐ仮押さえ処理', holdProtected, (api) => {
     assert.equal((await api().hold('buyer-1', [1], 'retry-key')).status, 201);
   });
 
-  test('解放プロセスが止まっていても、期限切れの席を別の人が取れる', async () => {
+  test('解放プロセスが止まっていても、猶予が終わった席を別の人が取れる', async () => {
     const first = await api().hold('buyer-1', [1]);
     assert.equal((await api().hold('buyer-2', [1])).body.error, 'seat_unavailable');
 
@@ -183,11 +185,10 @@ describeWithApi('両方を防ぐ仮押さえ処理', holdProtected, (api) => {
 
     const second = await api().hold('buyer-2', [1]);
     assert.equal(second.status, 201);
-    const { rows } = await api().pool.query('SELECT order_id FROM seats WHERE seat_number = 1');
-    assert.deepEqual(rows, [{ order_id: second.body.orderId }]);
+    assert.equal((await getSeat(api().pool, 1)).orderId, second.body.orderId);
   });
 
-  test('解放プロセスが止まっていても、期限切れの分は4枚に数えない', async () => {
+  test('解放プロセスが止まっていても、猶予が終わった分は4枚に数えない', async () => {
     const first = await api().hold('buyer-1', [1, 2, 3, 4]);
     assert.equal((await api().hold('buyer-1', [5])).body.error, 'limit_exceeded');
 
@@ -196,7 +197,15 @@ describeWithApi('両方を防ぐ仮押さえ処理', holdProtected, (api) => {
     assert.equal((await api().hold('buyer-1', [5, 6, 7, 8])).status, 201);
   });
 
-  test('期限切れの同じ席に200人が申し込んでも、成功は1人だけ', async () => {
+  test('猶予中の席は、別の人が取れず、本人の4枚にも数える', async () => {
+    const { body } = await api().hold('buyer-1', [1, 2, 3, 4]);
+    await startGracePeriod(api().pool, body.orderId!);
+
+    assert.equal((await api().hold('buyer-2', [1])).body.error, 'seat_unavailable');
+    assert.equal((await api().hold('buyer-1', [5])).body.error, 'limit_exceeded');
+  });
+
+  test('猶予が終わった同じ席に200人が申し込んでも、成功は1人だけ', async () => {
     const first = await api().hold('buyer-0', [1]);
     await expireHold(api().pool, first.body.orderId!);
 

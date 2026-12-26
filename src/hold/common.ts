@@ -13,17 +13,25 @@ export type HoldRequest = {
 export type Order = {
   orderId: string;
   status: string;
-  expiresAt: Date;
+  /** 支払いの期限。席は、この後も猶予が終わるまで確保している。 */
+  paymentDueAt: Date;
 };
 
 /** createdがfalseなら、再送と判断して最初の注文を返している。 */
 export type HoldResult = { order: Order; created: boolean };
 
-/** 席を仮押さえする処理。期限はholdSeconds秒後になる。 */
+export type HoldDuration = {
+  /** 仮押さえから支払いの期限まで（秒） */
+  paymentSeconds: number;
+  /** 支払いの期限から席を空けるまで（秒）。遅れて届く決済通知を待つ。 */
+  graceSeconds: number;
+};
+
+/** 席を仮押さえする処理。 */
 export type Hold = (
   pool: pg.Pool,
   request: HoldRequest,
-  holdSeconds: number,
+  duration: HoldDuration,
 ) => Promise<HoldResult>;
 
 export type RejectionReason =
@@ -43,7 +51,7 @@ export class HoldRejected extends Error {
 }
 
 /**
- * 仮押さえできる席の条件。解放プロセスが止まっていても、期限切れの席は取れる。
+ * 仮押さえできる席の条件。解放プロセスが止まっていても、猶予が終わった席は取れる。
  *
  * now()はトランザクションの開始時刻で止まるため、ロック待ちの間に期限が過ぎても
  * 気づけない。実際の時刻を返すclock_timestamp()で判定する。
@@ -58,7 +66,7 @@ export async function assertEventExists(client: pg.PoolClient, eventId: number):
   if (rowCount === 0) throw new HoldRejected('event_not_found');
 }
 
-/** 購入済みの席と期限内の仮押さえを数える。期限切れの仮押さえは数えない。 */
+/** 購入済みの席と仮押さえ中の席を数える。猶予中は数え、猶予が終われば数えない。 */
 export async function assertWithinLimit(
   client: pg.PoolClient,
   { eventId, buyerId, seatNumbers }: HoldRequest,
@@ -79,15 +87,18 @@ export async function assertWithinLimit(
 export async function createOrder(
   client: pg.PoolClient,
   { eventId, buyerId, seatNumbers }: HoldRequest,
-  holdSeconds: number,
+  { paymentSeconds, graceSeconds }: HoldDuration,
   requestKey: string | null,
 ): Promise<Order | undefined> {
   const { rows } = await client.query<Order>(
-    `INSERT INTO orders (event_id, buyer_id, seat_numbers, request_key, status, expires_at)
-     VALUES ($1, $2, $3, $4, 'held', clock_timestamp() + make_interval(secs => $5))
+    `INSERT INTO orders (event_id, buyer_id, seat_numbers, request_key, status,
+                         payment_due_at, hold_expires_at)
+     SELECT $1, $2, $3, $4, 'held',
+            held_at + make_interval(secs => $5), held_at + make_interval(secs => $5 + $6)
+       FROM clock_timestamp() AS held_at
      ON CONFLICT (request_key) DO NOTHING
-     RETURNING id AS "orderId", status, expires_at AS "expiresAt"`,
-    [eventId, buyerId, sortSeats(seatNumbers), requestKey, holdSeconds],
+     RETURNING id AS "orderId", status, payment_due_at AS "paymentDueAt"`,
+    [eventId, buyerId, sortSeats(seatNumbers), requestKey, paymentSeconds, graceSeconds],
   );
   return rows[0];
 }
@@ -96,10 +107,10 @@ export async function createOrder(
 export async function createOrderWithoutKey(
   client: pg.PoolClient,
   request: HoldRequest,
-  holdSeconds: number,
+  duration: HoldDuration,
 ): Promise<Order> {
   // キーがNULLなら一意制約に当たらないので、必ず作られる
-  return (await createOrder(client, request, holdSeconds, null))!;
+  return (await createOrder(client, request, duration, null))!;
 }
 
 /**
@@ -113,7 +124,7 @@ export async function holdAvailableSeats(
 ): Promise<void> {
   for (const seatNumber of sortSeats(seatNumbers)) {
     const { rowCount } = await client.query(
-      `UPDATE seats SET status = 'held', order_id = orders.id, hold_expires_at = orders.expires_at
+      `UPDATE seats SET status = 'held', order_id = orders.id, hold_expires_at = orders.hold_expires_at
          FROM orders
         WHERE orders.id = $3
           AND seats.event_id = $1 AND seats.seat_number = $2 AND ${SEAT_IS_TAKEABLE}`,
