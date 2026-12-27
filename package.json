@@ -7,9 +7,11 @@
   },
   "scripts": {
     "start": "node src/server.ts",
+    "start:releaser": "node src/release/worker.ts",
     "db:reset": "node scripts/reset-db.ts",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "experiment": "node scripts/experiment.ts",
+    "experiment:day2": "node scripts/experiment-day2.ts",
     "typecheck": "tsc"
   },
   "dependencies": {

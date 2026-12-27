@@ -1,30 +1,30 @@
-import { purchaseDoubleSaleProtected } from '../src/purchase/double-sale-protected.ts';
-import { purchaseProtected } from '../src/purchase/protected.ts';
-import { purchaseUnprotected } from '../src/purchase/unprotected.ts';
+import { holdDoubleSaleProtected } from '../src/hold/double-sale-protected.ts';
+import { holdProtected } from '../src/hold/protected.ts';
+import { holdUnprotected } from '../src/hold/unprotected.ts';
 import {
-  buySameSeatBy200Buyers,
-  buyTenSeatsByOneBuyer,
+  holdSameSeatBy200Buyers,
+  holdTenSeatsByOneBuyer,
   countStatus,
   startTestApi,
 } from '../test/support.ts';
 
 const RUNS = 10;
 
-const purchases = {
-  対策なし: purchaseUnprotected,
-  二重販売の対策だけ: purchaseDoubleSaleProtected,
-  両方の対策あり: purchaseProtected,
+const holds = {
+  対策なし: holdUnprotected,
+  二重販売の対策だけ: holdDoubleSaleProtected,
+  両方の対策あり: holdProtected,
 };
 
 const scenarios = {
-  '200人が同じ1席に申し込んだときの成功人数': buySameSeatBy200Buyers,
-  '1人が別々の10席に申し込んだときの成功席数': buyTenSeatsByOneBuyer,
+  '200人が同じ1席に申し込んだときの成功人数': holdSameSeatBy200Buyers,
+  '1人が別々の10席に申し込んだときの成功席数': holdTenSeatsByOneBuyer,
 };
 
 for (const [scenarioName, run] of Object.entries(scenarios)) {
   console.log(`\n${scenarioName}（${RUNS}回）`);
-  for (const [purchaseName, purchase] of Object.entries(purchases)) {
-    const api = await startTestApi(purchase);
+  for (const [holdName, hold] of Object.entries(holds)) {
+    const api = await startTestApi(hold);
     const successes: number[] = [];
     for (let i = 0; i < RUNS; i++) {
       await api.reset();
@@ -34,6 +34,6 @@ for (const [scenarioName, run] of Object.entries(scenarios)) {
       successes.push(countStatus(responses, 201));
     }
     await api.close();
-    console.log(`  ${purchaseName}: ${successes.join(', ')}`);
+    console.log(`  ${holdName}: ${successes.join(', ')}`);
   }
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
@@ -5,15 +6,24 @@ import pg from 'pg';
 import { createApp } from '../src/app.ts';
 import { createPool, DB_POOL_SIZE, resetDatabase } from '../src/db.ts';
 import { requireEnv } from '../src/env.ts';
-import type { Purchase } from '../src/purchase/common.ts';
+import type { Hold } from '../src/hold/common.ts';
+import type { ApplyPayment } from '../src/payment/common.ts';
+import { applyPayment } from '../src/payment/protected.ts';
 
-export type PurchaseResponse = { status: number; body: { orderId?: string; error?: string } };
+export type HoldResponse = {
+  status: number;
+  body: { orderId?: string; status?: string; paymentDueAt?: string; error?: string };
+};
+
+export type PaymentResponse = { status: number; body: { result?: string; error?: string } };
 
 export type TestApi = {
   pool: pg.Pool;
   reset: () => Promise<void>;
-  /** HTTPで購入を申し込む。 */
-  buy: (buyerId: string, seatNumbers: number[]) => Promise<PurchaseResponse>;
+  /** HTTPで仮押さえを申し込む。requestKeyを省くと、毎回新しいキーを付ける。 */
+  hold: (buyerId: string, seatNumbers: number[], requestKey?: string) => Promise<HoldResponse>;
+  /** HTTPで決済通知を送る。notificationIdを省くと、毎回新しいIDを付ける。 */
+  pay: (orderId: string, paidAt: Date, notificationId?: string) => Promise<PaymentResponse>;
   close: () => Promise<void>;
 };
 
@@ -33,14 +43,31 @@ async function createDatabaseIfMissing(connectionString: string): Promise<void> 
   }
 }
 
-/** 指定した購入処理を使うAPIを、テスト用のデータベースにつないで起動する。 */
-export async function startTestApi(purchase: Purchase): Promise<TestApi> {
+/** 指定した仮押さえ処理を使うAPIを、テスト用のデータベースにつないで起動する。 */
+export async function startTestApi(
+  hold: Hold,
+  payment: ApplyPayment = applyPayment,
+): Promise<TestApi> {
   const connectionString = requireEnv('TEST_DATABASE_URL');
   await createDatabaseIfMissing(connectionString);
   const pool = createPool(connectionString);
-  const server = serve({ fetch: createApp(pool, purchase).fetch, port: 0 });
+  const app = createApp(pool, {
+    hold,
+    holdDuration: { paymentSeconds: 600, graceSeconds: 300 },
+    applyPayment: payment,
+  });
+  const server = serve({ fetch: app.fetch, port: 0 });
   if (!server.listening) await once(server, 'listening');
   const { port } = server.address() as AddressInfo;
+
+  async function post<Body>(path: string, body: unknown): Promise<{ status: number; body: Body }> {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: (await response.json()) as Body };
+  }
 
   return {
     pool,
@@ -51,17 +78,10 @@ export async function startTestApi(purchase: Purchase): Promise<TestApi> {
         Array.from({ length: DB_POOL_SIZE }, () => pool.query('SELECT pg_sleep(0.05)')),
       );
     },
-    buy: async (buyerId, seatNumbers) => {
-      const response = await fetch(`http://127.0.0.1:${port}/purchases`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ eventId: 1, buyerId, seatNumbers }),
-      });
-      return {
-        status: response.status,
-        body: (await response.json()) as PurchaseResponse['body'],
-      };
-    },
+    hold: (buyerId, seatNumbers, requestKey = randomUUID()) =>
+      post('/holds', { requestKey, eventId: 1, buyerId, seatNumbers }),
+    pay: (orderId, paidAt, notificationId = randomUUID()) =>
+      post('/payment-notifications', { notificationId, orderId, paidAt }),
     close: async () => {
       await new Promise((resolve) => {
         server.close(resolve);
@@ -73,27 +93,80 @@ export async function startTestApi(purchase: Purchase): Promise<TestApi> {
 }
 
 /** 200人が同じ1席に同時に申し込む。 */
-export function buySameSeatBy200Buyers(api: TestApi): Promise<PurchaseResponse[]> {
-  return Promise.all(Array.from({ length: 200 }, (_, i) => api.buy(`buyer-${i + 1}`, [1])));
+export function holdSameSeatBy200Buyers(api: TestApi): Promise<HoldResponse[]> {
+  return Promise.all(Array.from({ length: 200 }, (_, i) => api.hold(`buyer-${i + 1}`, [1])));
 }
 
 /** 同じ人が別々の10席に、1席ずつ同時に申し込む。 */
-export function buyTenSeatsByOneBuyer(api: TestApi): Promise<PurchaseResponse[]> {
-  return Promise.all(Array.from({ length: 10 }, (_, i) => api.buy('buyer-1', [i + 1])));
+export function holdTenSeatsByOneBuyer(api: TestApi): Promise<HoldResponse[]> {
+  return Promise.all(Array.from({ length: 10 }, (_, i) => api.hold('buyer-1', [i + 1])));
 }
 
-export function countStatus(responses: PurchaseResponse[], status: number): number {
+export function countStatus(responses: { status: number }[], status: number): number {
   return responses.filter((response) => response.status === status).length;
 }
 
-export async function countSoldSeats(pool: pg.Pool): Promise<number> {
-  const { rows } = await pool.query<{ sold: number }>(
-    `SELECT count(*)::int AS sold FROM seats WHERE status = 'sold'`,
+export async function countTakenSeats(pool: pg.Pool): Promise<number> {
+  const { rows } = await pool.query<{ taken: number }>(
+    `SELECT count(*)::int AS taken FROM seats WHERE status <> 'available'`,
   );
-  return rows[0]!.sold;
+  return rows[0]!.taken;
 }
 
 export async function countOrders(pool: pg.Pool): Promise<number> {
   const { rows } = await pool.query<{ orders: number }>('SELECT count(*)::int AS orders FROM orders');
   return rows[0]!.orders;
+}
+
+/** 同じ申し込みを、同じ要求キーで10件同時に送る。 */
+export function sendSameHoldTenTimes(api: TestApi): Promise<HoldResponse[]> {
+  return Promise.all(Array.from({ length: 10 }, () => api.hold('buyer-1', [1], 'same-key')));
+}
+
+/** 支払いの期限が過ぎ、猶予の途中になった状態を作る。 */
+export function startGracePeriod(pool: pg.Pool, orderId: string): Promise<void> {
+  return moveHoldExpiry(pool, orderId, 240);
+}
+
+/** 猶予も終わり、席を空けてよい状態を作る。 */
+export function expireHold(pool: pg.Pool, orderId: string): Promise<void> {
+  return moveHoldExpiry(pool, orderId, 0);
+}
+
+/** 席を空ける時刻を今からseconds秒後に、支払いの期限をその5分前に動かす。 */
+async function moveHoldExpiry(pool: pg.Pool, orderId: string, seconds: number): Promise<void> {
+  await pool.query(
+    `WITH moved AS (
+       UPDATE orders
+          SET hold_expires_at = expiry, payment_due_at = expiry - interval '5 minutes'
+         FROM (SELECT clock_timestamp() + make_interval(secs => $2) AS expiry)
+        WHERE id = $1
+        RETURNING id, hold_expires_at
+     )
+     UPDATE seats SET hold_expires_at = moved.hold_expires_at
+       FROM moved WHERE seats.order_id = moved.id`,
+    [orderId, seconds],
+  );
+}
+
+/** 期限を動かした注文でも、必ず期限内になる支払い時刻。 */
+export function paidInTime(): Date {
+  return new Date(Date.now() - 10 * 60 * 1000);
+}
+
+export async function getOrderStatus(pool: pg.Pool, orderId: string): Promise<string> {
+  const { rows } = await pool.query<{ status: string }>('SELECT status FROM orders WHERE id = $1', [
+    orderId,
+  ]);
+  return rows[0]!.status;
+}
+
+export type SeatState = { status: string; orderId: string | null };
+
+export async function getSeat(pool: pg.Pool, seatNumber: number): Promise<SeatState> {
+  const { rows } = await pool.query<SeatState>(
+    'SELECT status, order_id AS "orderId" FROM seats WHERE seat_number = $1',
+    [seatNumber],
+  );
+  return rows[0]!;
 }
