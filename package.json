@@ -16,6 +16,8 @@
     "experiment": "node scripts/experiment.ts",
     "experiment:day2": "node scripts/experiment-day2.ts",
     "experiment:day3": "node scripts/experiment-day3.ts",
+    "experiment:replica": "node scripts/experiment-replica.ts",
+    "experiment:index": "node scripts/experiment-index.ts",
     "typecheck": "tsc"
   },
   "dependencies": {

@@ -5,14 +5,38 @@ services:
       POSTGRES_USER: ticketing
       POSTGRES_PASSWORD: ticketing
       POSTGRES_DB: ticketing
+    # wal_keep_sizeは、読み取り用DBとの接続が一時的に切れても、続きから送れるようにするため
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c wal_keep_size=1GB
     volumes:
       - db-data:/var/lib/postgresql
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
       # 初回起動時の一時サーバーはTCPで待ち受けないため、-hを付けて本番の起動を待つ
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ticketing"]
       interval: 1s
       timeout: 3s
       retries: 30
+
+  # 主DB（db）の変更を、わざと遅らせて写し続ける、読み取り用DB
+  replica:
+    image: postgres:18
+    user: postgres
+    command: /start-replica.sh
+    environment:
+      PGHOST: db
+      PGUSER: ticketing
+      PGPASSWORD: ticketing
+      REPLICA_DELAY_SECONDS: ${REPLICA_DELAY_SECONDS:-5}
+    volumes:
+      - ./db/start-replica.sh:/start-replica.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      db:
+        condition: service_healthy
 
   kafka:
     image: apache/kafka:4.4.0
@@ -39,12 +63,15 @@ services:
       timeout: 10s
       retries: 12
 
-  # Kafkaが止まっていても購入できるよう、APIはKafkaの起動を待たない
+  # Kafkaや読み取り用DBが止まっていても購入できるよう、APIはどちらの起動も待たない
   api:
     build: .
     environment:
       DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
+      # 空席表示だけが使う
+      REPLICA_DATABASE_URL: postgres://ticketing:ticketing@replica:5432/ticketing
       TEST_DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing_test
+      TEST_REPLICA_DATABASE_URL: postgres://ticketing:ticketing@replica:5432/ticketing_test
       # APIは使わない。db:reset、テスト、実験が使う
       KAFKA_BROKERS: kafka:9092
       PAYMENT_SECONDS: ${PAYMENT_SECONDS:-600}

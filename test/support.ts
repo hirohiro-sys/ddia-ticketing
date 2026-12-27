@@ -13,6 +13,7 @@ import { countUnprocessed, createKafka, ensureTopic } from '../src/kafka.ts';
 import { createProducer, publishPending } from '../src/outbox/publish.ts';
 import type { ApplyPayment } from '../src/payment/common.ts';
 import { applyPayment } from '../src/payment/protected.ts';
+import type { AvailableSeat } from '../src/seats/available.ts';
 import { applyMessage, type ApplyMessage } from '../src/view/apply.ts';
 import { consumeMessages } from '../src/view/consume.ts';
 import { clearViews } from '../src/view/rebuild.ts';
@@ -24,30 +25,56 @@ export type HoldResponse = {
 
 export type PaymentResponse = { status: number; body: { result?: string; error?: string } };
 
+export type SeatsResponse = {
+  status: number;
+  body: { seats?: AvailableSeat[]; error?: string };
+};
+
 export type TestApi = {
   pool: pg.Pool;
+  replicaPool: pg.Pool;
   reset: () => Promise<void>;
   /** HTTPで仮押さえを申し込む。requestKeyを省くと、毎回新しいキーを付ける。 */
   hold: (buyerId: string, seatNumbers: number[], requestKey?: string) => Promise<HoldResponse>;
   /** HTTPで決済通知を送る。notificationIdを省くと、毎回新しいIDを付ける。 */
   pay: (orderId: string, paidAt: Date, notificationId?: string) => Promise<PaymentResponse>;
+  /** HTTPで空席表示を開く。 */
+  listSeats: (eventId?: number | string) => Promise<SeatsResponse>;
+  /** 主DBの今の内容が、読み取り用DBに写り終わるまで待つ。 */
+  waitForReplica: () => Promise<void>;
   close: () => Promise<void>;
 };
 
-async function createDatabaseIfMissing(connectionString: string): Promise<void> {
+/** 接続先のデータベースではなく、postgresデータベースにつないで実行する。 */
+async function administerDatabase(
+  connectionString: string,
+  run: (client: pg.Client, database: string) => Promise<void>,
+): Promise<void> {
   const url = new URL(connectionString);
   const database = url.pathname.slice(1);
   url.pathname = '/postgres';
   const client = new pg.Client({ connectionString: url.href });
   await client.connect();
   try {
+    await run(client, database);
+  } finally {
+    await client.end();
+  }
+}
+
+export function createDatabaseIfMissing(connectionString: string): Promise<void> {
+  return administerDatabase(connectionString, async (client, database) => {
     const { rowCount } = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [
       database,
     ]);
     if (rowCount === 0) await client.query(`CREATE DATABASE ${client.escapeIdentifier(database)}`);
-  } finally {
-    await client.end();
-  }
+  });
+}
+
+export function dropDatabase(connectionString: string): Promise<void> {
+  return administerDatabase(connectionString, async (client, database) => {
+    await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(database)}`);
+  });
 }
 
 /** 指定した仮押さえ処理を使うAPIを、テスト用のデータベースにつないで起動する。 */
@@ -58,7 +85,9 @@ export async function startTestApi(
   const connectionString = requireEnv('TEST_DATABASE_URL');
   await createDatabaseIfMissing(connectionString);
   const pool = createPool(connectionString);
+  const replicaPool = createPool(requireEnv('TEST_REPLICA_DATABASE_URL'));
   const app = createApp(pool, {
+    replicaPool,
     hold,
     holdDuration: { paymentSeconds: 600, graceSeconds: 300 },
     applyPayment: payment,
@@ -78,6 +107,7 @@ export async function startTestApi(
 
   return {
     pool,
+    replicaPool,
     reset: async () => {
       await resetDatabase(pool);
       // 接続を張る時間差で申し込みがばらけないよう、先に全部つないでおく
@@ -89,14 +119,42 @@ export async function startTestApi(
       post('/holds', { requestKey, eventId: 1, buyerId, seatNumbers }),
     pay: (orderId, paidAt, notificationId = randomUUID()) =>
       post('/payment-notifications', { notificationId, orderId, paidAt }),
+    listSeats: async (eventId = 1) => {
+      const response = await fetch(`http://127.0.0.1:${port}/events/${eventId}/seats`);
+      return { status: response.status, body: (await response.json()) as SeatsResponse['body'] };
+    },
+    waitForReplica: () => waitForReplica(pool, replicaPool),
     close: async () => {
       await new Promise((resolve) => {
         server.close(resolve);
         if ('closeAllConnections' in server) server.closeAllConnections();
       });
       await pool.end();
+      await replicaPool.end();
     },
   };
+}
+
+async function waitForReplica(pool: pg.Pool, replicaPool: pg.Pool): Promise<void> {
+  const { rows } = await pool.query<{ position: string }>(
+    'SELECT pg_current_wal_insert_lsn() AS position',
+  );
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    try {
+      const { rowCount } = await replicaPool.query(
+        'SELECT 1 WHERE pg_last_wal_replay_lsn() >= $1::pg_lsn',
+        [rows[0]!.position],
+      );
+      if (rowCount === 1) return;
+    } catch (error) {
+      // 作ったばかりのデータベースは、写り終わるまで接続できない
+      const databaseIsMissing = error instanceof pg.DatabaseError && error.code === '3D000';
+      if (!databaseIsMissing) throw error;
+    }
+    await sleep(20);
+  }
+  throw new Error('30秒待っても、読み取り用DBが追いつかない');
 }
 
 /** 200人が同じ1席に同時に申し込む。 */

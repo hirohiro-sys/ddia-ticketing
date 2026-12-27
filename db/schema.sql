@@ -39,6 +39,9 @@ CREATE TABLE seats (
 
 CREATE INDEX seats_order_idx ON seats (order_id);
 
+-- 空席表示が使う。時刻は条件に書けないので、仮押さえ中の席はすべて含め、期限は検索のときに調べる
+CREATE INDEX seats_search_idx ON seats (event_id, seat_number) WHERE status IN ('available', 'held');
+
 -- 解放プロセスが、期限切れの仮押さえを探すために使う
 CREATE INDEX seats_hold_expires_idx ON seats (hold_expires_at) WHERE status = 'held';
 
