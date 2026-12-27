@@ -5,6 +5,7 @@
 # 同じマシンで別の処理が動いていると、数字が変わる。
 #
 # 条件は環境変数で変えられる。
+#   列の上限を変える: MAX_WAITING=200 scripts/experiment-day6.sh
 #   混雑しても断らない（D10の対策前）: MAX_WAITING=1000000 scripts/experiment-day6.sh
 #   条件を絞る: CONNECTIONS_LIST="400" PATTERNS="spread" scripts/experiment-day6.sh 1
 set -euo pipefail

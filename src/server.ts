@@ -9,7 +9,7 @@ const holdDuration = {
   paymentSeconds: positiveNumberEnv('PAYMENT_SECONDS', 600),
   graceSeconds: positiveNumberEnv('GRACE_SECONDS', 300),
 };
-const maxWaiting = positiveNumberEnv('MAX_WAITING', 200);
+const maxWaiting = positiveNumberEnv('MAX_WAITING', 2000);
 const dbPoolSize = positiveNumberEnv('DB_POOL_SIZE', DB_POOL_SIZE);
 const pool = createPool(requireEnv('DATABASE_URL'), dbPoolSize);
 const replicaPool = createPool(requireEnv('REPLICA_DATABASE_URL'));
