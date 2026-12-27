@@ -3,6 +3,7 @@ import type pg from 'pg';
 import { z } from 'zod';
 import { HoldRejected, MAX_SEATS_PER_BUYER, type Hold, type HoldDuration } from './hold/common.ts';
 import { PaymentRejected, type ApplyPayment } from './payment/common.ts';
+import { listAvailableSeats } from './seats/available.ts';
 
 const id = z.int32().positive();
 
@@ -24,13 +25,28 @@ const paymentNotificationSchema = z.object({
 });
 
 export type AppOptions = {
+  /** 読み取り用DB。古い内容が返るので、空席表示だけに使う。 */
+  replicaPool: pg.Pool;
   hold: Hold;
   holdDuration: HoldDuration;
   applyPayment: ApplyPayment;
 };
 
-export function createApp(pool: pg.Pool, { hold, holdDuration, applyPayment }: AppOptions): Hono {
+export function createApp(
+  pool: pg.Pool,
+  { replicaPool, hold, holdDuration, applyPayment }: AppOptions,
+): Hono {
   const app = new Hono();
+
+  // 売れた席が、しばらく空席に見えることがある。買えるかどうかは、仮押さえのときに主DBで判定する
+  app.get('/events/:eventId/seats', async (c) => {
+    const eventId = z.coerce.number().pipe(id).safeParse(c.req.param('eventId'));
+    if (!eventId.success) {
+      return c.json({ error: 'invalid_request', issues: eventId.error.issues }, 400);
+    }
+    const seats = await listAvailableSeats(replicaPool, eventId.data);
+    return seats ? c.json({ seats }) : c.json({ error: 'event_not_found' }, 404);
+  });
 
   app.post('/holds', async (c) => {
     const body: unknown = await c.req.json().catch(() => undefined);
