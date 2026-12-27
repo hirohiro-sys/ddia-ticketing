@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { recordTakenSeats, type TakenSeat } from '../outbox/record.ts';
 
 export const MAX_SEATS_PER_BUYER = 4;
 
@@ -116,22 +117,27 @@ export async function createOrderWithoutKey(
 /**
  * 空席の確認と更新を1つのUPDATEで行う。1席でも取れなければ申し込みを断る。
  * 複数の席は、デッドロックを避けるため必ず席番号順に1席ずつ更新する。
+ * 席が埋まったことと、猶予が終わった席を引き継いだことは、イベントとして残す。
  */
 export async function holdAvailableSeats(
   client: pg.PoolClient,
   { eventId, seatNumbers }: HoldRequest,
   orderId: string,
 ): Promise<void> {
+  const takenSeats: TakenSeat[] = [];
   for (const seatNumber of sortSeats(seatNumbers)) {
-    const { rowCount } = await client.query(
+    const { rows } = await client.query<TakenSeat>(
       `UPDATE seats SET status = 'held', order_id = orders.id, hold_expires_at = orders.hold_expires_at
          FROM orders
         WHERE orders.id = $3
-          AND seats.event_id = $1 AND seats.seat_number = $2 AND ${SEAT_IS_TAKEABLE}`,
+          AND seats.event_id = $1 AND seats.seat_number = $2 AND ${SEAT_IS_TAKEABLE}
+        RETURNING seats.seat_number AS "seatNumber", old.order_id AS "previousOrderId"`,
       [eventId, seatNumber, orderId],
     );
-    if (rowCount === 0) throw new HoldRejected('seat_unavailable');
+    if (!rows[0]) throw new HoldRejected('seat_unavailable');
+    takenSeats.push(rows[0]);
   }
+  await recordTakenSeats(client, eventId, orderId, takenSeats);
 }
 
 export function sortSeats(seatNumbers: number[]): number[] {

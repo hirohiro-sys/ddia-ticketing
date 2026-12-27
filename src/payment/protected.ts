@@ -2,6 +2,7 @@ import type pg from 'pg';
 import { withTransaction } from '../db.ts';
 import { lockEventBuyer } from '../event-buyer-lock.ts';
 import { MAX_SEATS_PER_BUYER, SEAT_IS_TAKEABLE } from '../hold/common.ts';
+import { recordMessage, recordTakenSeats, type TakenSeat } from '../outbox/record.ts';
 import {
   PaymentRejected,
   type ApplyPayment,
@@ -86,27 +87,43 @@ async function confirmOrder(
   { eventId, seatNumbers }: OrderToPay,
 ): Promise<void> {
   await client.query(`UPDATE orders SET status = 'confirmed' WHERE id = $1`, [orderId]);
-  await client.query(
+  const { rows } = await client.query<TakenSeat & { price: number }>(
     `UPDATE seats SET status = 'sold', order_id = $3, hold_expires_at = NULL
-      WHERE event_id = $1 AND seat_number = ANY($2)`,
+      WHERE event_id = $1 AND seat_number = ANY($2)
+      RETURNING seat_number AS "seatNumber", old.order_id AS "previousOrderId", price`,
     [eventId, seatNumbers, orderId],
   );
+  // 猶予が終わった後の確定では、いったん空いた席や、別の注文の席を取り直していることがある
+  await recordTakenSeats(client, eventId, orderId, rows);
+  const amount = rows.reduce((sum, { price }) => sum + price, 0);
+  await recordMessage(client, { type: 'order_confirmed', payload: { eventId, orderId, amount } });
 }
 
 /**
  * 返金扱いにする。仮押さえが残っていれば、席をすぐに空ける。
  * 確定済みの注文に二重の支払いが届いた場合は、注文も席も変えない。
  */
-async function refundOrder(client: pg.PoolClient, orderId: string): Promise<void> {
+async function refundOrder(
+  client: pg.PoolClient,
+  orderId: string,
+  { eventId }: OrderToPay,
+): Promise<void> {
   await client.query(
     `UPDATE orders SET status = 'refunded' WHERE id = $1 AND status = 'held'`,
     [orderId],
   );
-  await client.query(
+  const { rows } = await client.query<{ seatNumber: number }>(
     `UPDATE seats SET status = 'available', order_id = NULL, hold_expires_at = NULL
-      WHERE order_id = $1 AND status = 'held'`,
+      WHERE order_id = $1 AND status = 'held'
+      RETURNING seat_number AS "seatNumber"`,
     [orderId],
   );
+  if (rows.length === 0) return;
+  const seatNumbers = rows.map(({ seatNumber }) => seatNumber);
+  await recordMessage(client, {
+    type: 'seats_released',
+    payload: { eventId, orderId, seatNumbers },
+  });
 }
 
 /**
@@ -128,7 +145,7 @@ export const applyPayment: ApplyPayment = (pool, notification) =>
     await lockSeats(client, order);
     const result = (await canConfirm(client, notification)) ? 'confirmed' : 'refunded';
     if (result === 'confirmed') await confirmOrder(client, orderId, order);
-    else await refundOrder(client, orderId);
+    else await refundOrder(client, orderId, order);
 
     const { rowCount } = await client.query(
       `INSERT INTO payment_notifications (id, order_id, paid_at, result)

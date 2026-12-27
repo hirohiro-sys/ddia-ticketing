@@ -1,14 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { KafkaJS } from '@confluentinc/kafka-javascript';
 import { serve } from '@hono/node-server';
 import pg from 'pg';
 import { createApp } from '../src/app.ts';
 import { createPool, DB_POOL_SIZE, resetDatabase } from '../src/db.ts';
 import { requireEnv } from '../src/env.ts';
 import type { Hold } from '../src/hold/common.ts';
+import { createKafka, ensureTopic } from '../src/kafka.ts';
+import { createProducer, publishPending } from '../src/outbox/publish.ts';
 import type { ApplyPayment } from '../src/payment/common.ts';
 import { applyPayment } from '../src/payment/protected.ts';
+import { applyMessage, type ApplyMessage } from '../src/view/apply.ts';
+import { consumeMessages } from '../src/view/consume.ts';
 
 export type HoldResponse = {
   status: number;
@@ -169,4 +175,69 @@ export async function getSeat(pool: pg.Pool, seatNumber: number): Promise<SeatSt
     [seatNumber],
   );
   return rows[0]!;
+}
+
+export type ViewPipeline = {
+  topic: string;
+  producer: KafkaJS.Producer;
+  /** outboxに残っているイベントをすべてKafkaへ送り、送った件数を返す。 */
+  publishAll: () => Promise<number>;
+  /** Kafkaに届いているイベントを、ビュー更新プロセスがすべて処理するまで待つ。 */
+  waitForViews: () => Promise<void>;
+  close: () => Promise<void>;
+};
+
+/** 専用のトピックを作り、ビュー更新プロセスと同じ処理を動かす。 */
+export async function startViewPipeline(
+  pool: pg.Pool,
+  apply: ApplyMessage = applyMessage,
+): Promise<ViewPipeline> {
+  const kafka = createKafka(requireEnv('KAFKA_BROKERS'));
+  const topic = `test-${randomUUID()}`;
+  const groupId = topic;
+  await ensureTopic(kafka, topic);
+  const producer = createProducer(kafka);
+  await producer.connect();
+  const consumer = await consumeMessages(kafka, pool, { topic, groupId, apply });
+  const admin = kafka.admin();
+  await admin.connect();
+
+  async function countUnprocessed(): Promise<number> {
+    const ends = await admin.fetchTopicOffsets(topic);
+    const [group] = await admin.fetchOffsets({ groupId, topics: [topic] });
+    const committed = new Map(
+      group?.partitions.map(({ partition, offset }) => [partition, Number(offset)]),
+    );
+    return ends.reduce(
+      // まだ1件も処理していない列の読み取り位置は、数字にならないか負になる
+      (sum, { partition, high }) => sum + Number(high) - Math.max(committed.get(partition) || 0, 0),
+      0,
+    );
+  }
+
+  return {
+    topic,
+    producer,
+    publishAll: async () => {
+      let total = 0;
+      for (;;) {
+        const published = await publishPending(pool, producer, topic, 100);
+        if (published === 0) return total;
+        total += published;
+      }
+    },
+    waitForViews: async () => {
+      const deadline = Date.now() + 30_000;
+      while ((await countUnprocessed()) > 0) {
+        if (Date.now() > deadline) throw new Error('30秒待っても、ビューの更新が終わらない');
+        await sleep(50);
+      }
+    },
+    close: async () => {
+      await consumer.disconnect();
+      await producer.disconnect();
+      await admin.deleteTopics({ topics: [topic] });
+      await admin.disconnect();
+    },
+  };
 }

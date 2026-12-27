@@ -7,11 +7,22 @@ export function createPool(connectionString: string): pg.Pool {
   return new pg.Pool({ connectionString, max: DB_POOL_SIZE });
 }
 
-/** すべての表を作り直し、初期データを入れる。既存のデータは消える。 */
-export async function resetDatabase(pool: pg.Pool): Promise<void> {
-  for (const file of ['schema.sql', 'seed.sql']) {
-    await pool.query(await readFile(new URL(`../db/${file}`, import.meta.url), 'utf8'));
-  }
+export function readSql(file: string): Promise<string> {
+  return readFile(new URL(`../db/${file}`, import.meta.url), 'utf8');
+}
+
+/**
+ * すべての表を作り直し、初期データを入れる。既存のデータは消える。
+ * beforeCommitは、古い表が消え、新しい表がまだほかの処理から見えない間に呼ぶ。
+ */
+export async function resetDatabase(
+  pool: pg.Pool,
+  beforeCommit: () => Promise<void> = async () => {},
+): Promise<void> {
+  await withTransaction(pool, async (client) => {
+    for (const file of ['schema.sql', 'seed.sql']) await client.query(await readSql(file));
+    await beforeCommit();
+  });
 }
 
 export async function withTransaction<T>(
