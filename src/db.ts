@@ -3,8 +3,8 @@ import pg from 'pg';
 
 export const DB_POOL_SIZE = 10;
 
-export function createPool(connectionString: string): pg.Pool {
-  return new pg.Pool({ connectionString, max: DB_POOL_SIZE });
+export function createPool(connectionString: string, max = DB_POOL_SIZE): pg.Pool {
+  return new pg.Pool({ connectionString, max });
 }
 
 export function readSql(file: string): Promise<string> {
