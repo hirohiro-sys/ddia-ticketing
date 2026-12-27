@@ -1,4 +1,5 @@
-DROP TABLE IF EXISTS payment_notifications, seats, orders, event_buyers, events;
+DROP TABLE IF EXISTS available_seat_counts, sales_totals, processed_messages, outbox,
+  payment_notifications, seats, orders, event_buyers, events;
 
 CREATE TABLE events (
   id   integer PRIMARY KEY,
@@ -55,4 +56,41 @@ CREATE TABLE event_buyers (
   event_id integer NOT NULL REFERENCES events (id),
   buyer_id text NOT NULL,
   PRIMARY KEY (event_id, buyer_id)
+);
+
+-- Kafkaへ送るイベント。席や注文の変更と同じトランザクションで書き込む。
+-- eventsは公演を指すので、イベントの列名にはmessageを使う
+CREATE TABLE outbox (
+  message_id uuid PRIMARY KEY DEFAULT uuidv7(),
+  -- 書き込んだ順番。コミットの順番とは一致しないことがある
+  position   bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  type       text NOT NULL,
+  -- Kafkaで順番を守る単位。公演のIDを入れる
+  key        text NOT NULL,
+  payload    jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  -- Kafkaの受領を確認した時刻。NULLなら未送信
+  sent_at    timestamptz
+);
+
+CREATE INDEX outbox_unsent_idx ON outbox (position) WHERE sent_at IS NULL;
+
+-- ここから下は、イベントだけから作り直せる表。元のデータへの外部キーは付けない
+
+-- 空席数ビュー。猶予が終わっていても、まだ解放されていない席は数えない
+CREATE TABLE available_seat_counts (
+  event_id        integer PRIMARY KEY,
+  available_seats integer NOT NULL
+);
+
+-- 売上ビュー
+CREATE TABLE sales_totals (
+  event_id integer PRIMARY KEY,
+  amount   bigint NOT NULL
+);
+
+-- ビューに反映したイベント。同じイベントが再び届いたら無視する
+CREATE TABLE processed_messages (
+  message_id   uuid PRIMARY KEY,
+  processed_at timestamptz NOT NULL DEFAULT now()
 );

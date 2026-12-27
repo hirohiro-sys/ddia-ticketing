@@ -8,13 +8,18 @@
   "scripts": {
     "start": "node src/server.ts",
     "start:releaser": "node src/release/worker.ts",
+    "start:publisher": "node src/outbox/worker.ts",
+    "start:view-updater": "node src/view/worker.ts",
     "db:reset": "node scripts/reset-db.ts",
+    "db:reconcile": "node scripts/reconcile.ts",
     "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "experiment": "node scripts/experiment.ts",
     "experiment:day2": "node scripts/experiment-day2.ts",
+    "experiment:day3": "node scripts/experiment-day3.ts",
     "typecheck": "tsc"
   },
   "dependencies": {
+    "@confluentinc/kafka-javascript": "^1.11.1",
     "@hono/node-server": "^2.2.0",
     "hono": "^5.0.6",
     "pg": "^8.23.1",

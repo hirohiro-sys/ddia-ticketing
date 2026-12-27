@@ -14,11 +14,39 @@ services:
       timeout: 3s
       retries: 30
 
+  kafka:
+    image: apache/kafka:4.4.0
+    hostname: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      # 1台構成なので、複製は1つだけにする
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # 初期値は/tmpの下で、コンテナを作り直すと消える
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+
+  # Kafkaが止まっていても購入できるよう、APIはKafkaの起動を待たない
   api:
     build: .
     environment:
       DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
       TEST_DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing_test
+      # APIは使わない。db:reset、テスト、実験が使う
+      KAFKA_BROKERS: kafka:9092
       PAYMENT_SECONDS: ${PAYMENT_SECONDS:-600}
       GRACE_SECONDS: ${GRACE_SECONDS:-300}
     ports:
@@ -37,5 +65,31 @@ services:
       db:
         condition: service_healthy
 
+  publisher:
+    build: .
+    command: npm run start:publisher
+    environment:
+      DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
+      KAFKA_BROKERS: kafka:9092
+      PUBLISH_INTERVAL_SECONDS: ${PUBLISH_INTERVAL_SECONDS:-1}
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  view-updater:
+    build: .
+    command: npm run start:view-updater
+    environment:
+      DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
+      KAFKA_BROKERS: kafka:9092
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
 volumes:
   db-data:
+  kafka-data:
