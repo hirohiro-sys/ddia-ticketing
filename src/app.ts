@@ -30,11 +30,13 @@ export type AppOptions = {
   hold: Hold;
   holdDuration: HoldDuration;
   applyPayment: ApplyPayment;
+  /** DB接続を待つ処理がこの数に達していたら、新しい申し込みを断る。省略すると断らない。 */
+  maxWaiting?: number;
 };
 
 export function createApp(
   pool: pg.Pool,
-  { replicaPool, hold, holdDuration, applyPayment }: AppOptions,
+  { replicaPool, hold, holdDuration, applyPayment, maxWaiting = Infinity }: AppOptions,
 ): Hono {
   const app = new Hono();
 
@@ -54,6 +56,11 @@ export function createApp(
     if (!parsed.success) {
       return c.json({ error: 'invalid_request', issues: parsed.error.issues }, 400);
     }
+    // ここからholdがDB接続の列に並ぶまで、ほかの処理は割り込まないので、上限を超えて並ぶことはない
+    if (pool.waitingCount >= maxWaiting) {
+      c.header('Retry-After', '1');
+      return c.json({ error: 'busy' }, 503);
+    }
 
     try {
       const { order, created } = await hold(pool, parsed.data, holdDuration);
@@ -64,6 +71,7 @@ export function createApp(
     }
   });
 
+  // 席を取った人の支払いを落とさないよう、混雑していても断らない。
   // 返金扱いも「通知を受け取れた」ことに変わりはないので、200を返す
   app.post('/payment-notifications', async (c) => {
     const body: unknown = await c.req.json().catch(() => undefined);

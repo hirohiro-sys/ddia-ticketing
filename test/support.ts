@@ -81,6 +81,7 @@ export function dropDatabase(connectionString: string): Promise<void> {
 export async function startTestApi(
   hold: Hold,
   payment: ApplyPayment = applyPayment,
+  maxWaiting?: number,
 ): Promise<TestApi> {
   const connectionString = requireEnv('TEST_DATABASE_URL');
   await createDatabaseIfMissing(connectionString);
@@ -91,6 +92,7 @@ export async function startTestApi(
     hold,
     holdDuration: { paymentSeconds: 600, graceSeconds: 300 },
     applyPayment: payment,
+    maxWaiting,
   });
   const server = serve({ fetch: app.fetch, port: 0 });
   if (!server.listening) await once(server, 'listening');
