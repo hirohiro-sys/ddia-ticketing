@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createPool } from '../db.ts';
 import { positiveNumberEnv, requireEnv } from '../env.ts';
 import { createKafka, ensureTopic, TOPIC } from '../kafka.ts';
+import { pauseIfRequested } from '../pause.ts';
 import { createProducer, publishPending } from './publish.ts';
 
 const PUBLISH_LIMIT = 100;
@@ -22,7 +23,9 @@ console.log(`送信プロセスを起動しました（${intervalMs / 1000}秒�
 while (!stop.signal.aborted) {
   let published = 0;
   try {
-    published = await publishPending(pool, producer, TOPIC, PUBLISH_LIMIT);
+    published = await publishPending(pool, producer, TOPIC, PUBLISH_LIMIT, () =>
+      pauseIfRequested('after-send'),
+    );
     if (published > 0) console.log(`${published}件のイベントを送りました`);
   } catch (error) {
     console.error('送信に失敗しました。次の回でやり直します', error);

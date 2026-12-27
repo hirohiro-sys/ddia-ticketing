@@ -27,12 +27,14 @@ export async function sendMessages(
  * 「最後に送った番号より大きいもの」ではなく「未送信のもの」を読む。
  * 番号の小さいイベントが、後からコミットされることがあるため。
  * 送信後、送信済みにする前に止まると、次の回で同じイベントをもう一度送る。
+ * afterSendは、その「送信後、送信済みにする前」に呼ぶ。
  */
 export function publishPending(
   pool: pg.Pool,
   producer: KafkaJS.Producer,
   topic: string,
   limit: number,
+  afterSend: () => Promise<void> = async () => {},
 ): Promise<number> {
   return withTransaction(pool, async (client) => {
     const { rows } = await client.query<OutboxRow>(
@@ -46,6 +48,7 @@ export function publishPending(
     );
     if (rows.length === 0) return 0;
     await sendMessages(producer, topic, rows);
+    await afterSend();
     await client.query(
       'UPDATE outbox SET sent_at = clock_timestamp() WHERE message_id = ANY($1)',
       [rows.map(({ messageId }) => messageId)],

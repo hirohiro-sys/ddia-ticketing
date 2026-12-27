@@ -3,7 +3,13 @@ import type pg from 'pg';
 import { messageSchema } from '../outbox/message.ts';
 import type { ApplyMessage } from './apply.ts';
 
-export type ConsumeOptions = { topic: string; groupId: string; apply: ApplyMessage };
+export type ConsumeOptions = {
+  topic: string;
+  groupId: string;
+  apply: ApplyMessage;
+  /** DBへの保存後、読み取り位置を進める前に呼ぶ。 */
+  afterApply?: () => Promise<void>;
+};
 
 /**
  * Kafkaからイベントを受け取り、ビューに反映し続ける。止めるときはdisconnectを呼ぶ。
@@ -14,7 +20,7 @@ export type ConsumeOptions = { topic: string; groupId: string; apply: ApplyMessa
 export async function consumeMessages(
   kafka: KafkaJS.Kafka,
   pool: pg.Pool,
-  { topic, groupId, apply }: ConsumeOptions,
+  { topic, groupId, apply, afterApply = async () => {} }: ConsumeOptions,
 ): Promise<KafkaJS.Consumer> {
   const consumer = kafka.consumer({
     kafkaJS: { groupId, autoCommit: false, fromBeginning: true },
@@ -29,6 +35,7 @@ export async function consumeMessages(
         console.error(`反映に失敗しました。やり直します（列${partition}の${message.offset}番）`, error);
         throw error;
       }
+      await afterApply();
       const nextOffset = String(BigInt(message.offset) + 1n);
       await consumer.commitOffsets([{ topic, partition, offset: nextOffset }]);
     },

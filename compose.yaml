@@ -50,14 +50,14 @@ services:
       PAYMENT_SECONDS: ${PAYMENT_SECONDS:-600}
       GRACE_SECONDS: ${GRACE_SECONDS:-300}
     ports:
-      - "3000:3000"
+      - "${API_PORT:-3000}:3000"
     depends_on:
       db:
         condition: service_healthy
 
   releaser:
     build: .
-    command: npm run start:releaser
+    command: node src/release/worker.ts
     environment:
       DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
       RELEASE_INTERVAL_SECONDS: ${RELEASE_INTERVAL_SECONDS:-5}
@@ -67,11 +67,13 @@ services:
 
   publisher:
     build: .
-    command: npm run start:publisher
+    command: node src/outbox/worker.ts
     environment:
       DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
       KAFKA_BROKERS: kafka:9092
       PUBLISH_INTERVAL_SECONDS: ${PUBLISH_INTERVAL_SECONDS:-1}
+      # テスト用の停止点。src/pause.tsを参照
+      PAUSE_AT: ${PAUSE_AT:-}
     depends_on:
       db:
         condition: service_healthy
@@ -80,10 +82,11 @@ services:
 
   view-updater:
     build: .
-    command: npm run start:view-updater
+    command: node src/view/worker.ts
     environment:
       DATABASE_URL: postgres://ticketing:ticketing@db:5432/ticketing
       KAFKA_BROKERS: kafka:9092
+      PAUSE_AT: ${PAUSE_AT:-}
     depends_on:
       db:
         condition: service_healthy

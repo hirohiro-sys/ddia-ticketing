@@ -9,12 +9,13 @@ import { createApp } from '../src/app.ts';
 import { createPool, DB_POOL_SIZE, resetDatabase } from '../src/db.ts';
 import { requireEnv } from '../src/env.ts';
 import type { Hold } from '../src/hold/common.ts';
-import { createKafka, ensureTopic } from '../src/kafka.ts';
+import { countUnprocessed, createKafka, ensureTopic } from '../src/kafka.ts';
 import { createProducer, publishPending } from '../src/outbox/publish.ts';
 import type { ApplyPayment } from '../src/payment/common.ts';
 import { applyPayment } from '../src/payment/protected.ts';
 import { applyMessage, type ApplyMessage } from '../src/view/apply.ts';
 import { consumeMessages } from '../src/view/consume.ts';
+import { clearViews } from '../src/view/rebuild.ts';
 
 export type HoldResponse = {
   status: number;
@@ -184,6 +185,10 @@ export type ViewPipeline = {
   publishAll: () => Promise<number>;
   /** Kafkaに届いているイベントを、ビュー更新プロセスがすべて処理するまで待つ。 */
   waitForViews: () => Promise<void>;
+  stopConsumer: () => Promise<void>;
+  startConsumer: () => Promise<void>;
+  /** ビューを空にし、読み取り位置を先頭に戻す。 */
+  clearViews: () => Promise<void>;
   close: () => Promise<void>;
 };
 
@@ -191,6 +196,7 @@ export type ViewPipeline = {
 export async function startViewPipeline(
   pool: pg.Pool,
   apply: ApplyMessage = applyMessage,
+  afterApply?: () => Promise<void>,
 ): Promise<ViewPipeline> {
   const kafka = createKafka(requireEnv('KAFKA_BROKERS'));
   const topic = `test-${randomUUID()}`;
@@ -198,22 +204,10 @@ export async function startViewPipeline(
   await ensureTopic(kafka, topic);
   const producer = createProducer(kafka);
   await producer.connect();
-  const consumer = await consumeMessages(kafka, pool, { topic, groupId, apply });
+  const startConsumer = () => consumeMessages(kafka, pool, { topic, groupId, apply, afterApply });
+  let consumer = await startConsumer();
   const admin = kafka.admin();
   await admin.connect();
-
-  async function countUnprocessed(): Promise<number> {
-    const ends = await admin.fetchTopicOffsets(topic);
-    const [group] = await admin.fetchOffsets({ groupId, topics: [topic] });
-    const committed = new Map(
-      group?.partitions.map(({ partition, offset }) => [partition, Number(offset)]),
-    );
-    return ends.reduce(
-      // まだ1件も処理していない列の読み取り位置は、数字にならないか負になる
-      (sum, { partition, high }) => sum + Number(high) - Math.max(committed.get(partition) || 0, 0),
-      0,
-    );
-  }
 
   return {
     topic,
@@ -228,11 +222,16 @@ export async function startViewPipeline(
     },
     waitForViews: async () => {
       const deadline = Date.now() + 30_000;
-      while ((await countUnprocessed()) > 0) {
+      while ((await countUnprocessed(admin, { topic, groupId })) > 0) {
         if (Date.now() > deadline) throw new Error('30秒待っても、ビューの更新が終わらない');
         await sleep(50);
       }
     },
+    stopConsumer: () => consumer.disconnect(),
+    startConsumer: async () => {
+      consumer = await startConsumer();
+    },
+    clearViews: () => clearViews(pool, admin, groupId),
     close: async () => {
       await consumer.disconnect();
       await producer.disconnect();
